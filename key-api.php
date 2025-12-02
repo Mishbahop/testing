@@ -4,6 +4,8 @@ header('Content-Type: application/json');
 header('Access-Control-Allow-Origin: *');
 header('Access-Control-Allow-Methods: POST, GET, OPTIONS');
 header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With');
+header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+header('Pragma: no-cache');
 
 // Handle preflight requests
 if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
@@ -51,6 +53,12 @@ function loadDatabase() {
     if (!isset($db['admin_password']) && isset($db['settings']['admin_password'])) {
         $db['admin_password'] = $db['settings']['admin_password'];
     }
+    if (!isset($db['keys']) || !is_array($db['keys'])) {
+        $db['keys'] = [];
+    }
+    if (!isset($db['activity_logs']) || !is_array($db['activity_logs'])) {
+        $db['activity_logs'] = [];
+    }
 
     return $db;
 }
@@ -84,18 +92,147 @@ function logActivity($db, $message, $type = 'info') {
     return $db;
 }
 
+function normalizeKeyEntry($key) {
+    if (!is_array($key)) return [];
+    
+    $normalized = $key;
+    if (!isset($normalized['id'])) {
+        $normalized['id'] = uniqid('key_', true);
+    }
+    if (isset($normalized['duration']) && !isset($normalized['duration_days'])) {
+        $normalized['duration_days'] = $normalized['duration'];
+    }
+    if (!isset($normalized['total_uses'])) {
+        $normalized['total_uses'] = isset($normalized['uses_remaining']) ? intval($normalized['uses_remaining']) : 0;
+    }
+    if (!isset($normalized['uses_remaining'])) {
+        $normalized['uses_remaining'] = isset($normalized['total_uses']) ? intval($normalized['total_uses']) : 0;
+    } else {
+        $normalized['uses_remaining'] = intval($normalized['uses_remaining']);
+    }
+    if (!isset($normalized['status']) || $normalized['status'] === '') {
+        $normalized['status'] = 'active';
+    }
+    if (!isset($normalized['price'])) {
+        $normalized['price'] = isset($normalized['revenue']) ? floatval($normalized['revenue']) : 0;
+    } else {
+        $normalized['price'] = floatval($normalized['price']);
+    }
+    if (!isset($normalized['created_at'])) {
+        $normalized['created_at'] = date('c');
+    }
+    if (!isset($normalized['updated_at'])) {
+        $normalized['updated_at'] = $normalized['created_at'];
+    }
+    if (!isset($normalized['expires_at']) && isset($normalized['duration_days'])) {
+        $normalized['expires_at'] = date('c', time() + intval($normalized['duration_days']) * 86400);
+    }
+    if (!isset($normalized['usage_logs']) || !is_array($normalized['usage_logs'])) {
+        $normalized['usage_logs'] = [];
+    }
+    
+    return $normalized;
+}
+
+function mergeDatabases($serverDb, $incomingDb, $deletedKeys = []) {
+    if (!is_array($deletedKeys)) $deletedKeys = [];
+    
+    $merged = $serverDb;
+    
+    // Index current server keys by code
+    $serverKeys = [];
+    foreach ($serverDb['keys'] ?? [] as $key) {
+        if (!isset($key['key'])) continue;
+        $serverKeys[$key['key']] = normalizeKeyEntry($key);
+    }
+    
+    // Remove keys explicitly deleted by the client
+    foreach ($deletedKeys as $delKey) {
+        $delKey = trim((string)$delKey);
+        if ($delKey !== '' && isset($serverKeys[$delKey])) {
+            unset($serverKeys[$delKey]);
+        }
+    }
+    
+    // Merge incoming keys, keeping usage counters from whichever is lower
+    foreach ($incomingDb['keys'] ?? [] as $key) {
+        if (!isset($key['key'])) continue;
+        
+        $keyCode = $key['key'];
+        $incomingKey = normalizeKeyEntry($key);
+        
+        if (isset($serverKeys[$keyCode])) {
+            $serverKey = $serverKeys[$keyCode];
+            $incomingKey['uses_remaining'] = min(
+                $incomingKey['uses_remaining'],
+                $serverKey['uses_remaining']
+            );
+
+            $serverUpdatedTs = isset($serverKey['updated_at']) ? strtotime($serverKey['updated_at']) : 0;
+            $incomingUpdatedTs = isset($incomingKey['updated_at']) ? strtotime($incomingKey['updated_at']) : 0;
+            if ($serverUpdatedTs > $incomingUpdatedTs) {
+                $incomingKey['status'] = $serverKey['status'];
+                $incomingKey['updated_at'] = $serverKey['updated_at'] ?? $incomingKey['updated_at'];
+            }
+            
+            if (!isset($incomingKey['usage_logs']) || !is_array($incomingKey['usage_logs'])) {
+                $incomingKey['usage_logs'] = [];
+            }
+            if (isset($serverKey['usage_logs']) && is_array($serverKey['usage_logs'])) {
+                $incomingKey['usage_logs'] = array_merge($serverKey['usage_logs'], $incomingKey['usage_logs']);
+            }
+            
+            if (empty($incomingKey['created_at']) && !empty($serverKey['created_at'])) {
+                $incomingKey['created_at'] = $serverKey['created_at'];
+            }
+            if (empty($incomingKey['expires_at']) && !empty($serverKey['expires_at'])) {
+                $incomingKey['expires_at'] = $serverKey['expires_at'];
+            }
+        }
+        
+        $serverKeys[$keyCode] = $incomingKey;
+    }
+    
+    $merged['keys'] = array_values($serverKeys);
+    
+    // Merge settings/activity logs
+    $merged['settings'] = array_merge($serverDb['settings'] ?? [], $incomingDb['settings'] ?? []);
+    $merged['activity_logs'] = array_merge($serverDb['activity_logs'] ?? [], $incomingDb['activity_logs'] ?? []);
+    if (count($merged['activity_logs']) > 100) {
+        $merged['activity_logs'] = array_slice($merged['activity_logs'], -100);
+    }
+    
+    // Keep latest revenue provided by client, otherwise preserve server copy
+    if (isset($incomingDb['revenue']) && is_numeric($incomingDb['revenue'])) {
+        $merged['revenue'] = floatval($incomingDb['revenue']);
+    } elseif (!isset($merged['revenue'])) {
+        $merged['revenue'] = 0;
+    }
+    
+    // Normalize admin password to both locations
+    if (isset($incomingDb['settings']['admin_password'])) {
+        $merged['settings']['admin_password'] = $incomingDb['settings']['admin_password'];
+        $merged['admin_password'] = $incomingDb['settings']['admin_password'];
+    } elseif (isset($merged['settings']['admin_password'])) {
+        $merged['admin_password'] = $merged['settings']['admin_password'];
+    }
+    
+    return $merged;
+}
+
 // Handle the request
 $method = $_SERVER['REQUEST_METHOD'];
 $action = $_GET['action'] ?? '';
 
 $db = loadDatabase();
+$db = mergeDatabases($db, ['keys' => []]);
 
 if ($method === 'POST') {
     $input = json_decode(file_get_contents('php://input'), true);
     
     switch ($action) {
         case 'validate_key':
-            $key = $input['key'] ?? '';
+            $key = strtoupper(trim($input['key'] ?? ''));
             $ip = $_SERVER['REMOTE_ADDR'] ?? 'unknown';
             $user_agent = $_SERVER['HTTP_USER_AGENT'] ?? 'unknown';
             
@@ -103,8 +240,9 @@ if ($method === 'POST') {
             $key_found = null;
             $key_index = null;
             
-            foreach ($db['keys'] as $index => $k) {
-                if ($k['key'] === $key) {
+            foreach ($db['keys'] ?? [] as $index => $k) {
+                if (!isset($k['key'])) continue;
+                if (strtoupper($k['key']) === $key) {
                     $key_found = $k;
                     $key_index = $index;
                     break;
@@ -136,6 +274,7 @@ if ($method === 'POST') {
             
             if ($current_time > $expires_at) {
                 $db['keys'][$key_index]['status'] = 'expired';
+                $db['keys'][$key_index]['updated_at'] = date('c');
                 saveDatabase($db);
                 
                 echo json_encode([
@@ -157,7 +296,8 @@ if ($method === 'POST') {
             }
             
             // Valid key - decrement uses
-            $db['keys'][$key_index]['uses_remaining']--;
+            $db['keys'][$key_index]['uses_remaining'] = max(0, $db['keys'][$key_index]['uses_remaining'] - 1);
+            $db['keys'][$key_index]['updated_at'] = date('c');
             
             // Log usage
             $usage_log = [
@@ -197,11 +337,12 @@ if ($method === 'POST') {
             break;
             
         case 'check_status':
-            $key = $input['key'] ?? '';
+            $key = strtoupper(trim($input['key'] ?? ''));
             
             $key_found = null;
-            foreach ($db['keys'] as $k) {
-                if ($k['key'] === $key) {
+            foreach ($db['keys'] ?? [] as $k) {
+                if (!isset($k['key'])) continue;
+                if (strtoupper($k['key']) === $key) {
                     $key_found = $k;
                     break;
                 }
@@ -228,6 +369,7 @@ if ($method === 'POST') {
         case 'save_admin_db':
             $incoming_db = $input['db'] ?? null;
             $password = $input['admin_password'] ?? '';
+            $deleted_keys = $input['deleted_keys'] ?? [];
 
             if (!$incoming_db || !is_array($incoming_db)) {
                 echo json_encode(['success' => false, 'message' => 'No database payload received']);
@@ -248,7 +390,10 @@ if ($method === 'POST') {
             }
             $incoming_db['admin_password'] = $incoming_db['settings']['admin_password'] ?? $current_password;
 
-            $saved = saveDatabase($incoming_db);
+            // Merge incoming data into server DB so keys from other devices are preserved
+            $merged_db = mergeDatabases($db, $incoming_db, $deleted_keys);
+
+            $saved = saveDatabase($merged_db);
 
             if (!$saved) {
                 http_response_code(500);
@@ -259,7 +404,10 @@ if ($method === 'POST') {
                 exit;
             }
 
-            echo json_encode(['success' => true, 'message' => 'Database saved']);
+            // Update in-memory copy for subsequent actions in this request
+            $db = $merged_db;
+
+            echo json_encode(['success' => true, 'message' => 'Database saved', 'db' => $merged_db]);
             break;
             
         default:
@@ -268,17 +416,20 @@ if ($method === 'POST') {
 } elseif ($method === 'GET') {
     switch ($action) {
         case 'get_stats':
-            $total_keys = count($db['keys']);
-            $active_keys = count(array_filter($db['keys'], function($k) {
-                return $k['status'] === 'active';
+            $keys = $db['keys'] ?? [];
+            $total_keys = count($keys);
+            $active_keys = count(array_filter($keys, function($k) {
+                return isset($k['status']) && $k['status'] === 'active';
             }));
-            $expired_keys = count(array_filter($db['keys'], function($k) {
-                return $k['status'] === 'expired';
+            $expired_keys = count(array_filter($keys, function($k) {
+                return isset($k['status']) && $k['status'] === 'expired';
             }));
             
             $total_revenue = $db['revenue'] ?? 0;
-            $total_uses = array_reduce($db['keys'], function($sum, $k) {
-                return $sum + ($k['total_uses'] - $k['uses_remaining']);
+            $total_uses = array_reduce($keys, function($sum, $k) {
+                $total = isset($k['total_uses']) ? $k['total_uses'] : 0;
+                $remaining = isset($k['uses_remaining']) ? $k['uses_remaining'] : 0;
+                return $sum + ($total - $remaining);
             }, 0);
             
             echo json_encode([
@@ -299,7 +450,7 @@ if ($method === 'POST') {
             break;
 
         case 'get_admin_db':
-            echo json_encode($db);
+            echo json_encode(mergeDatabases($db, ['keys' => []]));
             break;
             
         default:

@@ -15,6 +15,7 @@ class GlobalKeyAdmin {
         this.adminPassword = sessionStorage.getItem('admin_password') || '';
         this.serverSyncFailed = false;
         this.lastSyncErrorMessage = '';
+        this.deletedKeys = new Set();
         
         this.defaultPrices = {
             '1': 9.99,
@@ -280,6 +281,10 @@ class GlobalKeyAdmin {
         try {
             this.persistLocalDatabase();
             const synced = await this.syncDatabaseToServer();
+            if (synced) {
+                this.keys = this.db.keys || [];
+                this.deletedKeys.clear();
+            }
             
             // Create backup with timestamp
             const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
@@ -320,7 +325,33 @@ class GlobalKeyAdmin {
     normalizeDatabase(db) {
         const normalized = { ...db };
         normalized.settings = normalized.settings || {};
-        normalized.keys = normalized.keys || [];
+        normalized.keys = (normalized.keys || []).map(key => {
+            const normalizedKey = { ...key };
+            if (!normalizedKey.id) normalizedKey.id = this.generateId();
+            if (normalizedKey.duration && !normalizedKey.duration_days) {
+                normalizedKey.duration_days = normalizedKey.duration;
+            }
+            if (normalizedKey.total_uses == null && normalizedKey.uses_remaining != null) {
+                normalizedKey.total_uses = normalizedKey.uses_remaining;
+            }
+            if (normalizedKey.uses_remaining == null && normalizedKey.total_uses != null) {
+                normalizedKey.uses_remaining = normalizedKey.total_uses;
+            }
+            if (normalizedKey.total_uses != null) normalizedKey.total_uses = Number(normalizedKey.total_uses);
+            if (normalizedKey.uses_remaining != null) normalizedKey.uses_remaining = Number(normalizedKey.uses_remaining);
+            if (normalizedKey.price == null) {
+                normalizedKey.price = typeof normalizedKey.revenue === 'number' ? normalizedKey.revenue : 0;
+            }
+            if (normalizedKey.price != null) normalizedKey.price = Number(normalizedKey.price);
+            if (!normalizedKey.status) normalizedKey.status = 'active';
+            if (!normalizedKey.created_at) normalizedKey.created_at = new Date().toISOString();
+            if (!normalizedKey.updated_at) normalizedKey.updated_at = normalizedKey.created_at;
+            if (!normalizedKey.expires_at && normalizedKey.duration_days) {
+                normalizedKey.expires_at = new Date(Date.now() + normalizedKey.duration_days * 24 * 60 * 60 * 1000).toISOString();
+            }
+            normalizedKey.usage_logs = normalizedKey.usage_logs || [];
+            return normalizedKey;
+        });
         normalized.activity_logs = normalized.activity_logs || [];
         if (typeof normalized.revenue !== 'number') {
             normalized.revenue = Number(normalized.revenue || 0);
@@ -331,6 +362,7 @@ class GlobalKeyAdmin {
         if (!normalized.admin_password && normalized.settings.admin_password) {
             normalized.admin_password = normalized.settings.admin_password;
         }
+        normalized.deleted_keys = normalized.deleted_keys || [];
         return normalized;
     }
 
@@ -348,6 +380,7 @@ class GlobalKeyAdmin {
         const password = this.adminPassword || this.getStoredAdminPassword();
         if (!password) {
             console.warn('Admin password not set; skipping remote sync');
+            this.lastSyncErrorMessage = 'Admin password missing; please log in again.';
             return false;
         }
 
@@ -358,7 +391,8 @@ class GlobalKeyAdmin {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     admin_password: password,
-                    db: this.db
+                    db: this.db,
+                    deleted_keys: Array.from(this.deletedKeys)
                 })
             });
 
@@ -378,6 +412,13 @@ class GlobalKeyAdmin {
 
             if (!result.success) {
                 throw new Error(result.message || 'Unknown error saving database');
+            }
+
+            if (result.db) {
+                this.db = this.normalizeDatabase(result.db);
+                this.keys = this.db.keys || [];
+                this.persistLocalDatabase();
+                this.deletedKeys.clear();
             }
 
             this.serverSyncFailed = false;
@@ -573,6 +614,7 @@ class GlobalKeyAdmin {
             id: this.generateId(),
             key: key,
             created_at: now.toISOString(),
+            updated_at: now.toISOString(),
             expires_at: expiresAt.toISOString(),
             duration_days: durationDays,
             uses_remaining: usesLimit,
@@ -970,6 +1012,7 @@ class GlobalKeyAdmin {
                     `Are you sure you want to revoke key: ${keyData.key}?`,
                     async () => {
                         keyData.status = 'revoked';
+                        keyData.updated_at = new Date().toISOString();
                         this.logActivity(`Revoked key: ${keyData.key}`);
                         const synced = await this.saveDatabase();
                         this.renderKeysTable();
@@ -985,6 +1028,7 @@ class GlobalKeyAdmin {
             case 'activate':
                 (async () => {
                     keyData.status = 'active';
+                    keyData.updated_at = new Date().toISOString();
                     this.logActivity(`Activated key: ${keyData.key}`);
                     const synced = await this.saveDatabase();
                     this.renderKeysTable();
@@ -1001,6 +1045,7 @@ class GlobalKeyAdmin {
                     'Delete Key',
                     `Are you sure you want to delete key: ${keyData.key}? This cannot be undone.`,
                     async () => {
+                        this.deletedKeys.add(keyData.key);
                         this.db.keys = this.db.keys.filter(k => k.id !== keyId);
                         this.logActivity(`Deleted key: ${keyData.key}`);
                         const synced = await this.saveDatabase();
@@ -1189,6 +1234,7 @@ class GlobalKeyAdmin {
             const expiresAt = new Date(key.expires_at);
             if (expiresAt < now && key.status === 'active') {
                 key.status = 'expired';
+                key.updated_at = new Date().toISOString();
                 revokedCount++;
             }
         });
